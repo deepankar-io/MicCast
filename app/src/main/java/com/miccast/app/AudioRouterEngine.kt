@@ -7,6 +7,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.Equalizer
 import android.media.audiofx.NoiseSuppressor
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.*
@@ -41,6 +42,9 @@ class AudioRouterEngine(private val context: Context) {
     private val _outputs = MutableStateFlow<List<AudioDeviceInfo>>(emptyList())
     val outputs = _outputs.asStateFlow()
 
+    private val _saveNotification = MutableStateFlow<String?>(null)
+    val saveNotification = _saveNotification.asStateFlow()
+
     var selectedInput: AudioDeviceInfo? = null
     var selectedOutput: AudioDeviceInfo? = null
     var saveTreeUri: Uri? = null
@@ -55,6 +59,7 @@ class AudioRouterEngine(private val context: Context) {
     @Volatile var midLevel: Short = 200
     @Volatile var trebleLevel: Short = 150
 
+    private var activeRecorder: AudioRecord? = null
     private var activeTrack: AudioTrack? = null
     private var equalizer: Equalizer? = null
 
@@ -68,6 +73,10 @@ class AudioRouterEngine(private val context: Context) {
         audioManager.registerAudioDeviceCallback(deviceCallback, null)
     }
 
+    fun dismissNotification() {
+        _saveNotification.value = null
+    }
+
     fun refreshDevices() {
         val validInputTypes = setOf(
             AudioDeviceInfo.TYPE_BUILTIN_MIC,
@@ -76,9 +85,9 @@ class AudioRouterEngine(private val context: Context) {
             AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO
         )
+        // Use A2DP (Media) for Bluetooth speakers so audio routes reliably without call-mode lockout
         val validOutputTypes = setOf(
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
@@ -87,8 +96,11 @@ class AudioRouterEngine(private val context: Context) {
 
         val inList = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
             .filter { it.type in validInputTypes }
+            .distinctBy { formatDeviceName(it) }
+
         val outList = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             .filter { it.type in validOutputTypes }
+            .distinctBy { formatDeviceName(it) }
 
         _inputs.value = inList
         _outputs.value = outList
@@ -97,10 +109,19 @@ class AudioRouterEngine(private val context: Context) {
             selectedInput = inList.firstOrNull()
         }
         if (selectedOutput == null || outList.none { it.id == selectedOutput?.id }) {
-            selectedOutput = outList.firstOrNull {
-                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
-            } ?: outList.firstOrNull()
+            selectedOutput = outList.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+                ?: outList.firstOrNull()
         }
+    }
+
+    fun setInputDevice(device: AudioDeviceInfo) {
+        selectedInput = device
+        activeRecorder?.setPreferredDevice(device)
+    }
+
+    fun setOutputDevice(device: AudioDeviceInfo) {
+        selectedOutput = device
+        activeTrack?.setPreferredDevice(device)
     }
 
     fun updateAudioParams() {
@@ -120,6 +141,12 @@ class AudioRouterEngine(private val context: Context) {
         if (_isLive.value) return
         _isLive.value = true
 
+        // Ensure normal media routing mode (not call mode) so Bluetooth A2DP works
+        audioManager.mode = AudioManager.MODE_NORMAL
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.clearCommunicationDevice()
+        }
+
         job = scope.launch {
             val sampleRate = 44100
             val channelIn = AudioFormat.CHANNEL_IN_MONO
@@ -130,8 +157,9 @@ class AudioRouterEngine(private val context: Context) {
             val minBufOut = AudioTrack.getMinBufferSize(sampleRate, channelOut, encoding)
             val bufferSize = max(minBufIn, minBufOut).coerceAtLeast(2048)
 
+            // Use MIC source so Android does not force call-mode routing to earpiece/internal speaker
             val recorder = AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioSource(MediaRecorder.AudioSource.MIC)
                 .setAudioFormat(
                     AudioFormat.Builder()
                         .setEncoding(encoding)
@@ -143,6 +171,7 @@ class AudioRouterEngine(private val context: Context) {
                 .build()
 
             selectedInput?.let { recorder.setPreferredDevice(it) }
+            activeRecorder = recorder
 
             val aec = if (echoShieldEnabled && AcousticEchoCanceler.isAvailable()) {
                 AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
@@ -156,7 +185,7 @@ class AudioRouterEngine(private val context: Context) {
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build()
                 )
                 .setAudioFormat(
@@ -168,7 +197,6 @@ class AudioRouterEngine(private val context: Context) {
                 )
                 .setBufferSizeInBytes(bufferSize)
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                 .build()
 
             selectedOutput?.let { track.setPreferredDevice(it) }
@@ -225,6 +253,7 @@ class AudioRouterEngine(private val context: Context) {
                 aec?.release()
                 ns?.release()
                 equalizer?.release()
+                activeRecorder = null
                 activeTrack = null
                 equalizer = null
 
@@ -256,6 +285,8 @@ class AudioRouterEngine(private val context: Context) {
                         tempFile.inputStream().use { it.copyTo(out) }
                     }
                     tempFile.delete()
+                    val folderName = treeUri.lastPathSegment?.substringAfterLast(':') ?: "Selected Folder"
+                    _saveNotification.value = "Saved $fileName to $folderName"
                     return
                 }
             }
@@ -265,7 +296,10 @@ class AudioRouterEngine(private val context: Context) {
             ).apply { mkdirs() }
             tempFile.copyTo(File(defaultDir, fileName), overwrite = true)
             tempFile.delete()
-        } catch (_: Exception) {}
+            _saveNotification.value = "Saved $fileName to Music/MicCast"
+        } catch (e: Exception) {
+            _saveNotification.value = "Save failed: ${e.localizedMessage ?: "Storage error"}"
+        }
     }
 
     private fun writeWavHeader(out: OutputStream, sampleRate: Int, channels: Int, bitsPerSample: Int) {
